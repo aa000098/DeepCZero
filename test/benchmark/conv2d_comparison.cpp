@@ -84,11 +84,11 @@ void benchmark_conv2d(const ConvConfig& config) {
     auto& b_data = b.raw_data();
 
     for (size_t i = 0; i < x_data.size(); ++i)
-        x_data[i] = (static_cast<float>(rand()) / RAND_MAX) * 0.1f;
+        x_data[i] = (static_cast<float>(rand()) / static_cast<float>(RAND_MAX)) * 0.1f;
     for (size_t i = 0; i < w_data.size(); ++i)
-        w_data[i] = (static_cast<float>(rand()) / RAND_MAX) * 0.1f;
+        w_data[i] = (static_cast<float>(rand()) / static_cast<float>(RAND_MAX)) * 0.1f;
     for (size_t i = 0; i < b_data.size(); ++i)
-        b_data[i] = (static_cast<float>(rand()) / RAND_MAX) * 0.1f;
+        b_data[i] = (static_cast<float>(rand()) / static_cast<float>(RAND_MAX)) * 0.1f;
 
     // Calculate FLOPs: N * OC * OH * OW * (2 * C * KH * KW)
     double flops = static_cast<double>(config.N) * config.OC * OH * OW *

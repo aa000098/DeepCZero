@@ -71,8 +71,8 @@ void benchmark_comparison() {
         // Initialize with random values
         auto& A_data = A.raw_data();
         auto& B_data = B.raw_data();
-        for (size_t i = 0; i < A_data.size(); ++i) A_data[i] = static_cast<float>(rand()) / RAND_MAX;
-        for (size_t i = 0; i < B_data.size(); ++i) B_data[i] = static_cast<float>(rand()) / RAND_MAX;
+        for (size_t i = 0; i < A_data.size(); ++i) A_data[i] = static_cast<float>(rand()) / static_cast<float>(RAND_MAX);
+        for (size_t i = 0; i < B_data.size(); ++i) B_data[i] = static_cast<float>(rand()) / static_cast<float>(RAND_MAX);
 
         // Benchmark MKL version
         Tensor<float> C_mkl;
@@ -165,8 +165,8 @@ void benchmark_batched_comparison() {
 
     auto& A_data = A.raw_data();
     auto& B_data = B.raw_data();
-    for (size_t i = 0; i < A_data.size(); ++i) A_data[i] = static_cast<float>(rand()) / RAND_MAX;
-    for (size_t i = 0; i < B_data.size(); ++i) B_data[i] = static_cast<float>(rand()) / RAND_MAX;
+    for (size_t i = 0; i < A_data.size(); ++i) A_data[i] = static_cast<float>(rand()) / static_cast<float>(RAND_MAX);
+    for (size_t i = 0; i < B_data.size(); ++i) B_data[i] = static_cast<float>(rand()) / static_cast<float>(RAND_MAX);
 
     // Benchmark MKL version
     Tensor<float> C_mkl;

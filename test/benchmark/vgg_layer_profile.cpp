@@ -19,7 +19,7 @@ static double ms_since(Clock::time_point t0) {
 
 static Tensor<> random_tensor(const std::vector<size_t>& shape, float scale = 0.1f) {
 	Tensor<> t(shape);
-	for (auto& v : t.raw_data()) v = (static_cast<float>(rand()) / RAND_MAX - 0.5f) * scale;
+	for (auto& v : t.raw_data()) v = (static_cast<float>(rand()) / static_cast<float>(RAND_MAX) - 0.5f) * scale;
 	return t;
 }
 

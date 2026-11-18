@@ -206,22 +206,21 @@ Variable function::Upsample::forward(const std::vector<Variable>& xs) {
 			}
 		}
 	} else {
-		#pragma omp parallel for collapse(4)
-		for (size_t n = 0; n < N; n++) {
-			for (size_t c = 0; c < C; c++) {
-				for (size_t oh = 0; oh < OH; oh++) {
-					for (size_t ow = 0; ow < OW; ow++) {
-						size_t ih = oh / sf;
-						size_t iw = ow / sf;
-						out_data[n * C * OH * OW + c * OH * OW + oh * OW + ow] =
-							x({n, c, ih, iw});
-					}
-				}
+		const Tensor<> x_contig = x.contiguous();
+		const float* x_ptr = x_contig.raw_data().data();
+
+		#pragma omp parallel for collapse(2)
+		for (size_t nc = 0; nc < N * C; nc++) {
+			for (size_t oh = 0; oh < OH; oh++) {
+				const float* in_row = x_ptr + nc * H * W + (oh / sf) * W;
+				float* out_row = out_data.data() + (nc * OH + oh) * OW;
+				for (size_t ow = 0; ow < OW; ow++)
+					out_row[ow] = in_row[ow / sf];
 			}
 		}
 	}
 
-	Tensor<> result(out_shape, out_data);
+	Tensor<> result(out_shape, std::move(out_data));
 	if (!orig_device.is_cpu()) result = result.to(orig_device);
 	return Variable(result);
 }

@@ -55,6 +55,37 @@ Variable function::BatchNorm2dFunc::forward(const std::vector<Variable>& xs) {
 	saved_mean = Tensor<>({C}, mu.raw_data());
 	saved_inv_std = inverse_std(var, eps);
 
+	if (!is_training) {
+		// Eval: fold the normalization into one affine pass per channel,
+		// y = x * scale[c] + shift[c], instead of four broadcast copies and
+		// four element-wise passes over the whole tensor.
+		std::vector<float> scale(C), shift(C);
+		for (size_t c = 0; c < C; ++c) {
+			scale[c] = gamma.raw_data()[c] * saved_inv_std.raw_data()[c];
+			shift[c] = beta.raw_data()[c] - mu.raw_data()[c] * scale[c];
+		}
+
+		Tensor<> xc = x.contiguous();
+		const float* xp = xc.raw_data().data();
+		Tensor<> y({N, C, H, W});
+		float* yp = y.raw_data().data();
+		const size_t HW = H * W;
+
+		#pragma omp parallel for collapse(2)
+		for (size_t n = 0; n < N; ++n) {
+			for (size_t c = 0; c < C; ++c) {
+				const float s = scale[c], b = shift[c];
+				const float* xr = xp + (n * C + c) * HW;
+				float* yr = yp + (n * C + c) * HW;
+				for (size_t i = 0; i < HW; ++i)
+					yr[i] = xr[i] * s + b;
+			}
+		}
+
+		if (!orig_device.is_cpu()) y = y.to(orig_device);
+		return Variable(y);
+	}
+
 	// Broadcast for element-wise ops (contiguous for MKL compatibility)
 	Tensor<> mu_4d({1, C, 1, 1}, mu.raw_data());
 	Tensor<> inv_std_4d({1, C, 1, 1}, saved_inv_std.raw_data());

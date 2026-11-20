@@ -234,34 +234,73 @@ Tensor<T> im2col_array(	const Tensor<T> &img,
 	}
 #endif
 
-	// to array
-	auto padded = img.pad({{0, 0}, {0, 0}, {PH, PH}, {PW, PW}}, 0);
+	// Padding is handled by bounds checks instead of copying a padded image.
+	Tensor<T> src = img.contiguous();
+	const T* ip = src.raw_data().data();
+	const size_t CKK = C * KH * KW;
 
-	Tensor<T> col({N, C, KH, KW, OH, OW});
+	if (to_matrix) {
+		// Write the [N*OH*OW, C*KH*KW] layout directly (no transpose + copy afterwards).
+		Tensor<T> col({N * OH * OW, CKK});
+		T* cp = col.raw_data().data();
 
-	#pragma omp parallel for collapse(4)
-    for (size_t n = 0; n < N; ++n) {
-        for (size_t c = 0; c < C; ++c) {
-            for (size_t j = 0; j < KH; ++j) {
-                for (size_t i = 0; i < KW; ++i) {
-                    for (size_t y = 0; y < OH; ++y) {
-                        for (size_t x = 0; x < OW; ++x)
-                            col({n, c, j, i, y, x}) = padded({n, c, j + y * SH, i + x * SW});
-                    }
-                }
-            }
-        }
-    }
-
-	if (to_matrix) { 
-		col = col.transpose({0, 4, 5, 1, 2, 3});
-		col = col.contiguous();
-		col = col.reshape({N * OH * OW, C * KH * KW});
+		#pragma omp parallel for collapse(2)
+		for (size_t n = 0; n < N; ++n) {
+			for (size_t y = 0; y < OH; ++y) {
+				for (size_t x = 0; x < OW; ++x) {
+					T* row = cp + ((n * OH + y) * OW + x) * CKK;
+					for (size_t c = 0; c < C; ++c) {
+						const T* img_c = ip + (n * C + c) * H * W;
+						for (size_t j = 0; j < KH; ++j) {
+							const size_t h_in = y * SH + j;
+							const bool h_ok = h_in >= PH && h_in < H + PH;
+							T* dst = row + (c * KH + j) * KW;
+							for (size_t i = 0; i < KW; ++i) {
+								const size_t w_in = x * SW + i;
+								dst[i] = (h_ok && w_in >= PW && w_in < W + PW)
+									? img_c[(h_in - PH) * W + (w_in - PW)]
+									: T{};
+							}
+						}
+					}
+				}
+			}
+		}
+		return col;
 	}
 
 	// [N, C, KH, KW, OH, OW]
-	return col;
+	Tensor<T> col({N, C, KH, KW, OH, OW});
+	T* cp = col.raw_data().data();
 
+	#pragma omp parallel for collapse(4)
+	for (size_t n = 0; n < N; ++n) {
+		for (size_t c = 0; c < C; ++c) {
+			for (size_t j = 0; j < KH; ++j) {
+				for (size_t i = 0; i < KW; ++i) {
+					const T* img_c = ip + (n * C + c) * H * W;
+					T* dst = cp + (((n * C + c) * KH + j) * KW + i) * OH * OW;
+					for (size_t y = 0; y < OH; ++y) {
+						const size_t h_in = y * SH + j;
+						T* dst_row = dst + y * OW;
+						if (h_in < PH || h_in >= H + PH) {
+							std::fill(dst_row, dst_row + OW, T{});
+							continue;
+						}
+						const T* src_row = img_c + (h_in - PH) * W;
+						for (size_t x = 0; x < OW; ++x) {
+							const size_t w_in = x * SW + i;
+							dst_row[x] = (w_in >= PW && w_in < W + PW)
+								? src_row[w_in - PW]
+								: T{};
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return col;
 }
 
 
@@ -300,35 +339,42 @@ Tensor<T> col2im_array(	const Tensor<T> &col,
 	}
 #endif
 
-	Tensor<T> col_arr = col;
+	// Scatter-add column entries back into the image. Padding positions are
+	// skipped by bounds checks instead of accumulating into a padded buffer.
+	Tensor<T> src = col.contiguous();
+	const T* cp = src.raw_data().data();
+	const size_t CKK = C * KH * KW;
 
+	Tensor<T> img({N, C, H, W}, T{});
+	T* ip = img.raw_data().data();
 
-	if (to_matrix) {
-		col_arr = col_arr.reshape({N, OH, OW, C, KH, KW});
-		col_arr = col_arr.transpose({0, 3, 4, 5, 1, 2});	
-		col_arr.contiguous();
+	// Windows inside one (n, c) plane overlap, so each plane is accumulated
+	// by a single thread; parallelise over planes only.
+	#pragma omp parallel for collapse(2)
+	for (size_t n = 0; n < N; ++n) {
+		for (size_t c = 0; c < C; ++c) {
+			T* img_c = ip + (n * C + c) * H * W;
+			for (size_t j = 0; j < KH; ++j) {
+				for (size_t i = 0; i < KW; ++i) {
+					for (size_t y = 0; y < OH; ++y) {
+						const size_t h_in = y * SH + j;
+						if (h_in < PH || h_in >= H + PH) continue;
+						T* img_row = img_c + (h_in - PH) * W;
+						for (size_t x = 0; x < OW; ++x) {
+							const size_t w_in = x * SW + i;
+							if (w_in < PW || w_in >= W + PW) continue;
+							const T v = to_matrix
+								? cp[((n * OH + y) * OW + x) * CKK + (c * KH + j) * KW + i]
+								: cp[(((n * C + c) * KH + j) * KW + i) * OH * OW + y * OW + x];
+							img_row[w_in - PW] += v;
+						}
+					}
+				}
+			}
+		}
 	}
 
-	// to array
-	Tensor<T> padded_img({N, C, H + 2*PH + SH - 1, W + 2*PW + SW - 1});
-
-	//#pragma omp parallel for collapse(4)
-    for (size_t n = 0; n < N; ++n) {
-        for (size_t c = 0; c < C; ++c) {
-            for (size_t j = 0; j < KH; ++j) {
-                for (size_t i = 0; i < KW; ++i) {
-                    for (size_t y = 0; y < OH; ++y) {
-                        for (size_t x = 0; x < OW; ++x) {
-                            padded_img({n, c, j + y * SH, i + x * SW}) += col_arr({n, c, j, i, y, x});
-						}
-                    }
-                }
-            }
-        }
-    }
-
-	return padded_img.slice({{0,N}, {0,C}, {PH, PH+H}, {PW, PW+W}});
-
+	return img;
 }
 
 template<typename T>

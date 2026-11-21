@@ -69,6 +69,11 @@ namespace tensor {
 			return *this;
 		}
 
+		Tensor<T>& operator/=(const Tensor<T>& other) {
+			div_inplace(*this, other);
+			return *this;
+		}
+
 		Tensor<T> operator+=(T scalar) {
 			add_scalar_inplace(*this, scalar);
 			return *this;

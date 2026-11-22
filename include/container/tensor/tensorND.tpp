@@ -48,20 +48,13 @@ namespace tensor {
 		if (dim >= shape.size() || start >= end || end > shape[dim])
 			throw std::invalid_argument("Invalid slice range");
 
+		// Return a view sharing this tensor's buffer (same as operator[] and
+		// TensorView::slice): no copy, and writes through the slice reach the
+		// original. Call contiguous() on the result when a copy is needed.
 		std::vector<size_t> new_shape = shape;
 		new_shape[dim] = end - start;
 
-		TensorND<T> result(new_shape);
-
-		std::vector<size_t> idx(shape.size(), 0);
-		for (size_t flat_idx = 0; flat_idx < result.size(); flat_idx++) {
-			auto new_idx = unflatten_index(flat_idx, new_shape);
-			idx = new_idx;
-			idx[dim] += start;
-			result(new_idx) = (*this)(idx);
-		}
-
-		return std::make_shared<TensorND<T>>(result);
+		return std::make_shared<TensorView<T>>(new_shape, data_ptr, strides, start * strides[dim]);
 	}
 
 	template<typename T>

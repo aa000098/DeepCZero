@@ -2,6 +2,7 @@
 
 #include "container/tensor/tensorbase.hpp"
 #include "container/tensor/tensor1D.hpp"
+#include "container/tensor/tensorview.hpp"
 
 namespace tensor {
 	
@@ -12,8 +13,9 @@ std::shared_ptr<TensorBase<T>> Tensor1D<T>::slice(size_t dim, size_t start, size
 	if (start >= end || end > data_ptr->size())
 		throw std::out_of_range("Invalid slice range for Tensor1D");
 
-	std::vector<T> sliced(data_ptr->begin() + start, data_ptr->begin() + end);
-	return std::make_shared<Tensor1D<T>>(sliced);
+	// View over the same buffer, consistent with TensorND::slice.
+	return std::make_shared<TensorView<T>>(std::vector<size_t>{end - start}, data_ptr,
+	                                       std::vector<size_t>{1}, start);
 }
 
 template <typename T>

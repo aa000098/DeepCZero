@@ -3,6 +3,9 @@
 #ifdef USE_DNNL
 
 #include <dnnl.hpp>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include "container/tensor/tensor.hpp"
 #include "container/tensor/tensor_functions.hpp"
 #include "container/tensor/tensor_utils.hpp"
@@ -14,6 +17,99 @@ template<typename T>
 constexpr bool can_use_dnnl() {
     return std::is_same<T, float>::value;  // oneDNN primarily optimized for float
 }
+
+namespace dnnl_detail {
+
+inline dnnl::engine& cpu_engine() {
+    static dnnl::engine eng(dnnl::engine::kind::cpu, 0);
+    return eng;
+}
+
+inline dnnl::stream& cpu_stream() {
+    static dnnl::stream s(cpu_engine());
+    return s;
+}
+
+// Everything that depends only on the convolution shape. Creating a
+// primitive involves kernel selection and JIT code generation, so it is
+// cached per shape instead of being rebuilt on every call.
+struct ConvPlan {
+    dnnl::convolution_forward::primitive_desc pd;
+    dnnl::convolution_forward prim;
+    dnnl::memory::desc user_src_md, user_weights_md, user_dst_md;
+    bool reorder_src = false, reorder_weights = false, reorder_dst = false;
+    dnnl::reorder src_reorder, weights_reorder, dst_reorder;
+    // Scratch buffers in the primitive's preferred (blocked) layout.
+    dnnl::memory conv_src, conv_weights, conv_dst;
+};
+
+using ConvKey = std::tuple<int64_t, int64_t, int64_t, int64_t,   // N, C, H, W
+                           int64_t, int64_t, int64_t,            // OC, KH, KW
+                           int64_t, int64_t, int64_t, int64_t,   // SH, SW, PH, PW
+                           bool>;                                // has bias
+
+inline ConvPlan& conv_plan(const ConvKey& key) {
+    using namespace dnnl;
+    static std::map<ConvKey, ConvPlan> cache;
+    static std::mutex mtx;
+
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+
+    auto [N, C, H, W, OC, KH, KW, SH, SW, PH, PW, has_bias] = key;
+    const int64_t OH = (H + 2 * PH - KH) / SH + 1;
+    const int64_t OW = (W + 2 * PW - KW) / SW + 1;
+
+    auto& eng = cpu_engine();
+    ConvPlan plan;
+
+    plan.user_src_md     = memory::desc({N, C, H, W},    memory::data_type::f32, memory::format_tag::nchw);
+    plan.user_weights_md = memory::desc({OC, C, KH, KW}, memory::data_type::f32, memory::format_tag::oihw);
+    plan.user_dst_md     = memory::desc({N, OC, OH, OW}, memory::data_type::f32, memory::format_tag::nchw);
+
+    // format_tag::any lets oneDNN pick the layout its fastest kernel wants.
+    auto any_src_md     = memory::desc({N, C, H, W},    memory::data_type::f32, memory::format_tag::any);
+    auto any_weights_md = memory::desc({OC, C, KH, KW}, memory::data_type::f32, memory::format_tag::any);
+    auto any_dst_md     = memory::desc({N, OC, OH, OW}, memory::data_type::f32, memory::format_tag::any);
+    auto bias_md        = memory::desc({OC}, memory::data_type::f32, memory::format_tag::x);
+
+    memory::dims strides = {SH, SW};
+    memory::dims pad_l = {PH, PW};
+    memory::dims pad_r = {PH, PW};
+
+    if (has_bias) {
+        plan.pd = convolution_forward::primitive_desc(
+            eng, prop_kind::forward_inference, algorithm::convolution_auto,
+            any_src_md, any_weights_md, bias_md, any_dst_md, strides, pad_l, pad_r);
+    } else {
+        plan.pd = convolution_forward::primitive_desc(
+            eng, prop_kind::forward_inference, algorithm::convolution_auto,
+            any_src_md, any_weights_md, any_dst_md, strides, pad_l, pad_r);
+    }
+    plan.prim = convolution_forward(plan.pd);
+
+    plan.reorder_src     = plan.pd.src_desc()     != plan.user_src_md;
+    plan.reorder_weights = plan.pd.weights_desc() != plan.user_weights_md;
+    plan.reorder_dst     = plan.pd.dst_desc()     != plan.user_dst_md;
+
+    if (plan.reorder_src) {
+        plan.conv_src = memory(plan.pd.src_desc(), eng);
+        plan.src_reorder = reorder(memory(plan.user_src_md, eng, nullptr), plan.conv_src);
+    }
+    if (plan.reorder_weights) {
+        plan.conv_weights = memory(plan.pd.weights_desc(), eng);
+        plan.weights_reorder = reorder(memory(plan.user_weights_md, eng, nullptr), plan.conv_weights);
+    }
+    if (plan.reorder_dst) {
+        plan.conv_dst = memory(plan.pd.dst_desc(), eng);
+        plan.dst_reorder = reorder(plan.conv_dst, memory(plan.user_dst_md, eng, nullptr));
+    }
+
+    return cache.emplace(key, std::move(plan)).first->second;
+}
+
+} // namespace dnnl_detail
 
 // oneDNN-optimized 2D convolution (forward pass)
 // Input: x [N, C, H, W]
@@ -29,125 +125,67 @@ Tensor<T> conv2d_dnnl(
     std::pair<size_t, size_t> padding = {0, 0}
 ) {
     static_assert(can_use_dnnl<T>(), "oneDNN conv2d only supports float type");
-
     using namespace dnnl;
 
-    // Get shapes
     auto x_shape = x.get_shape();  // [N, C, H, W]
     auto w_shape = w.get_shape();  // [OC, C, KH, KW]
-
-    if (x_shape.size() != 4 || w_shape.size() != 4) {
+    if (x_shape.size() != 4 || w_shape.size() != 4)
         throw std::runtime_error("conv2d_dnnl: input must be 4D tensors");
+
+    const size_t N = x_shape[0], C = x_shape[1], H = x_shape[2], W = x_shape[3];
+    const size_t OC = w_shape[0], KH = w_shape[2], KW = w_shape[3];
+    const size_t SH = stride.first, SW = stride.second;
+    const size_t PH = padding.first, PW = padding.second;
+    const size_t OH = (H + 2 * PH - KH) / SH + 1;
+    const size_t OW = (W + 2 * PW - KW) / SW + 1;
+    const bool has_bias = !b.empty();
+
+    auto& eng = dnnl_detail::cpu_engine();
+    auto& s = dnnl_detail::cpu_stream();
+    auto& plan = dnnl_detail::conv_plan({
+        (int64_t)N, (int64_t)C, (int64_t)H, (int64_t)W,
+        (int64_t)OC, (int64_t)KH, (int64_t)KW,
+        (int64_t)SH, (int64_t)SW, (int64_t)PH, (int64_t)PW, has_bias});
+
+    // Wrap tensor buffers directly; no copies.
+    Tensor<T> x_c = x.contiguous();
+    Tensor<T> w_c = w.contiguous();
+    Tensor<T> y({N, OC, OH, OW});
+
+    memory user_src(plan.user_src_md, eng, const_cast<T*>(x_c.raw_data().data()));
+    memory user_weights(plan.user_weights_md, eng, const_cast<T*>(w_c.raw_data().data()));
+    memory user_dst(plan.user_dst_md, eng, y.raw_data().data());
+
+    memory src = user_src;
+    if (plan.reorder_src) {
+        plan.src_reorder.execute(s, user_src, plan.conv_src);
+        src = plan.conv_src;
     }
-
-    size_t N = x_shape[0];   // batch size
-    size_t C = x_shape[1];   // input channels
-    size_t H = x_shape[2];   // input height
-    size_t W = x_shape[3];   // input width
-
-    size_t OC = w_shape[0];  // output channels
-    size_t KH = w_shape[2];  // kernel height
-    size_t KW = w_shape[3];  // kernel width
-
-    auto [SH, SW] = stride;
-    auto [PH, PW] = padding;
-
-    // Calculate output dimensions
-    size_t OH = (H + 2 * PH - KH) / SH + 1;
-    size_t OW = (W + 2 * PW - KW) / SW + 1;
-
-    // Create oneDNN engine (CPU)
-    engine eng(engine::kind::cpu, 0);
-    stream s(eng);
-
-    // Define memory dimensions
-    memory::dims src_dims = {static_cast<int64_t>(N), static_cast<int64_t>(C),
-                              static_cast<int64_t>(H), static_cast<int64_t>(W)};
-    memory::dims weights_dims = {static_cast<int64_t>(OC), static_cast<int64_t>(C),
-                                  static_cast<int64_t>(KH), static_cast<int64_t>(KW)};
-    memory::dims dst_dims = {static_cast<int64_t>(N), static_cast<int64_t>(OC),
-                              static_cast<int64_t>(OH), static_cast<int64_t>(OW)};
-    memory::dims strides_dims = {static_cast<int64_t>(SH), static_cast<int64_t>(SW)};
-    memory::dims padding_dims_l = {static_cast<int64_t>(PH), static_cast<int64_t>(PW)};
-    memory::dims padding_dims_r = {static_cast<int64_t>(PH), static_cast<int64_t>(PW)};
-
-    // Create memory descriptors
-    auto src_md = memory::desc(src_dims, memory::data_type::f32, memory::format_tag::nchw);
-    auto weights_md = memory::desc(weights_dims, memory::data_type::f32, memory::format_tag::oihw);
-    auto dst_md = memory::desc(dst_dims, memory::data_type::f32, memory::format_tag::nchw);
-
-    // Make input tensors contiguous and KEEP them in scope
-    Tensor<T> x_contig = x.contiguous();
-    Tensor<T> w_contig = w.contiguous();
-    
-    // Copy input data to vectors to ensure memory stability
-    const auto& x_data = x_contig.raw_data();
-    const auto& w_data = w_contig.raw_data();
-    std::vector<T> src_vec(x_data.begin(), x_data.end());
-    std::vector<T> weights_vec(w_data.begin(), w_data.end());
-
-    // Create memory objects
-    auto src_mem = memory(src_md, eng, src_vec.data());
-    auto weights_mem = memory(weights_md, eng, weights_vec.data());
-
-    // Allocate output memory
-    std::vector<T> dst_data(N * OC * OH * OW);
-    auto dst_mem = memory(dst_md, eng, dst_data.data());
-
-    // Create convolution primitive descriptor (oneDNN 3.x API)
-    if (!b.empty()) {
-        // With bias
-        auto b_shape = b.get_shape();
-        memory::dims bias_dims = {static_cast<int64_t>(b_shape[0])};
-        auto bias_md = memory::desc(bias_dims, memory::data_type::f32, memory::format_tag::x);
-
-        Tensor<T> b_contig = b.contiguous();
-        const auto& b_data = b_contig.raw_data();
-        std::vector<T> bias_vec(b_data.begin(), b_data.end());
-        auto bias_mem = memory(bias_md, eng, bias_vec.data());
-
-        auto conv_pd = convolution_forward::primitive_desc(
-            eng,
-            prop_kind::forward_inference,
-            algorithm::convolution_direct,  // Use direct for simplicity/stability
-            src_md, weights_md, bias_md, dst_md,
-            strides_dims, padding_dims_l, padding_dims_r
-        );
-
-        auto conv_prim = convolution_forward(conv_pd);
-
-        // Execute convolution
-        conv_prim.execute(s, {
-            {DNNL_ARG_SRC, src_mem},
-            {DNNL_ARG_WEIGHTS, weights_mem},
-            {DNNL_ARG_BIAS, bias_mem},
-            {DNNL_ARG_DST, dst_mem}
-        });
-    } else {
-        // Without bias
-        auto conv_pd = convolution_forward::primitive_desc(
-            eng,
-            prop_kind::forward_inference,
-            algorithm::convolution_direct,
-            src_md, weights_md, dst_md,
-            strides_dims, padding_dims_l, padding_dims_r
-        );
-
-        auto conv_prim = convolution_forward(conv_pd);
-
-        // Execute convolution
-        conv_prim.execute(s, {
-            {DNNL_ARG_SRC, src_mem},
-            {DNNL_ARG_WEIGHTS, weights_mem},
-            {DNNL_ARG_DST, dst_mem}
-        });
+    memory weights = user_weights;
+    if (plan.reorder_weights) {
+        plan.weights_reorder.execute(s, user_weights, plan.conv_weights);
+        weights = plan.conv_weights;
     }
+    memory dst = plan.reorder_dst ? plan.conv_dst : user_dst;
 
-    // Wait for completion
+    std::unordered_map<int, memory> args = {
+        {DNNL_ARG_SRC, src},
+        {DNNL_ARG_WEIGHTS, weights},
+        {DNNL_ARG_DST, dst},
+    };
+    Tensor<T> b_c;
+    if (has_bias) {
+        b_c = b.contiguous();
+        args.emplace(DNNL_ARG_BIAS,
+                     memory(plan.pd.bias_desc(), eng, const_cast<T*>(b_c.raw_data().data())));
+    }
+    plan.prim.execute(s, args);
+
+    if (plan.reorder_dst)
+        plan.dst_reorder.execute(s, plan.conv_dst, user_dst);
+
     s.wait();
-
-    // Return result tensor
-    return Tensor<T>({N, OC, OH, OW}, dst_data);
+    return y;
 }
 
 } // namespace tensor

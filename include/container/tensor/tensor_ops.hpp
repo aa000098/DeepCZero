@@ -30,6 +30,10 @@
 #include "container/tensor/tensor_ops_cudnn.hpp"
 #endif
 
+#ifdef USE_DNNL
+#include "container/tensor/tensor_ops_dnnl.hpp"
+#endif
+
 #include "config/backend_config.hpp"
 
 namespace tensor {
@@ -279,21 +283,42 @@ void add_inplace(Tensor<T>& a, const Tensor<T>& b) {
 		return;
 	}
 #endif
-	const auto& shape_a = a.get_shape();
+	const std::vector<size_t> shape_a = a.get_shape();
 	Tensor<T> b_bc = (shape_a == b.get_shape()) ? b : broadcast_to(b, shape_a);
 
 	const size_t ndim = shape_a.size();
 	const size_t total = a.size();
+	if (total == 0) return;
 
-	//#pragma omp parallel for
-	for (size_t flat_idx = 0; flat_idx < total; ++flat_idx) {
-		std::vector<size_t> idx(ndim);
-		size_t rem = flat_idx;
-		for (size_t i = ndim; i-- > 0;) {
-			idx[i] = rem % shape_a[i];
-			rem /= shape_a[i];
+	// Walk both tensors through their strides directly (a may be a view,
+	// b_bc has stride 0 on broadcast dims). No per-element index vectors.
+	const std::vector<size_t> a_strides = a.get_strides();
+	const std::vector<size_t> b_strides = b_bc.get_strides();
+	T* a_ptr = a.raw_data().data() + a.get_offset();
+	const T* b_ptr = b_bc.raw_data().data() + b_bc.get_offset();
+
+	if (ndim == 0) { a_ptr[0] += b_ptr[0]; return; }
+
+	// Treat the tensor as `rows` runs of length `inner` (the last dim):
+	// decompose the coordinate once per row, then stream along the row.
+	const size_t inner = shape_a[ndim - 1];
+	const size_t a_is = a_strides[ndim - 1];
+	const size_t b_is = b_strides[ndim - 1];
+	const size_t rows = total / inner;
+
+	#pragma omp parallel for if(total > 65536)
+	for (size_t row = 0; row < rows; ++row) {
+		size_t rem = row, a_off = 0, b_off = 0;
+		for (size_t d = ndim - 1; d-- > 0;) {
+			const size_t idx = rem % shape_a[d];
+			rem /= shape_a[d];
+			a_off += idx * a_strides[d];
+			b_off += idx * b_strides[d];
 		}
-		a(idx) += b_bc(idx);
+		T* ar = a_ptr + a_off;
+		const T* br = b_ptr + b_off;
+		for (size_t j = 0; j < inner; ++j)
+			ar[j * a_is] += br[j * b_is];
 	}
 }
 
@@ -313,21 +338,38 @@ void sub_inplace(Tensor<T>& a, const Tensor<T>& b) {
 		return;
 	}
 #endif
-	const auto& shape_a = a.get_shape();
+	const std::vector<size_t> shape_a = a.get_shape();
 	Tensor<T> b_bc = (shape_a == b.get_shape()) ? b : broadcast_to(b, shape_a);
 
 	const size_t ndim = shape_a.size();
 	const size_t total = a.size();
+	if (total == 0) return;
 
-	//#pragma omp parallel for
-	for (size_t flat_idx = 0; flat_idx < total; ++flat_idx) {
-		std::vector<size_t> idx(ndim);
-		size_t rem = flat_idx;
-		for (size_t i = ndim; i-- > 0;) {
-			idx[i] = rem % shape_a[i];
-			rem /= shape_a[i];
+	const std::vector<size_t> a_strides = a.get_strides();
+	const std::vector<size_t> b_strides = b_bc.get_strides();
+	T* a_ptr = a.raw_data().data() + a.get_offset();
+	const T* b_ptr = b_bc.raw_data().data() + b_bc.get_offset();
+
+	if (ndim == 0) { a_ptr[0] -= b_ptr[0]; return; }
+
+	const size_t inner = shape_a[ndim - 1];
+	const size_t a_is = a_strides[ndim - 1];
+	const size_t b_is = b_strides[ndim - 1];
+	const size_t rows = total / inner;
+
+	#pragma omp parallel for if(total > 65536)
+	for (size_t row = 0; row < rows; ++row) {
+		size_t rem = row, a_off = 0, b_off = 0;
+		for (size_t d = ndim - 1; d-- > 0;) {
+			const size_t idx = rem % shape_a[d];
+			rem /= shape_a[d];
+			a_off += idx * a_strides[d];
+			b_off += idx * b_strides[d];
 		}
-		a(idx) -= b_bc(idx);
+		T* ar = a_ptr + a_off;
+		const T* br = b_ptr + b_off;
+		for (size_t j = 0; j < inner; ++j)
+			ar[j * a_is] -= br[j * b_is];
 	}
 }
 
@@ -347,43 +389,84 @@ void mul_inplace(Tensor<T>& a, const Tensor<T>& b) {
 		return;
 	}
 #endif
-	const auto& shape_a = a.get_shape();
+	const std::vector<size_t> shape_a = a.get_shape();
 	Tensor<T> b_bc = (shape_a == b.get_shape()) ? b : broadcast_to(b, shape_a);
 
 	const size_t ndim = shape_a.size();
 	const size_t total = a.size();
+	if (total == 0) return;
 
-	//#pragma omp parallel for
-	for (size_t flat_idx = 0; flat_idx < total; ++flat_idx) {
-		std::vector<size_t> idx(ndim);
-		size_t rem = flat_idx;
-		for (size_t i = ndim; i-- > 0;) {
-			idx[i] = rem % shape_a[i];
-			rem /= shape_a[i];
+	const std::vector<size_t> a_strides = a.get_strides();
+	const std::vector<size_t> b_strides = b_bc.get_strides();
+	T* a_ptr = a.raw_data().data() + a.get_offset();
+	const T* b_ptr = b_bc.raw_data().data() + b_bc.get_offset();
+
+	if (ndim == 0) { a_ptr[0] *= b_ptr[0]; return; }
+
+	const size_t inner = shape_a[ndim - 1];
+	const size_t a_is = a_strides[ndim - 1];
+	const size_t b_is = b_strides[ndim - 1];
+	const size_t rows = total / inner;
+
+	#pragma omp parallel for if(total > 65536)
+	for (size_t row = 0; row < rows; ++row) {
+		size_t rem = row, a_off = 0, b_off = 0;
+		for (size_t d = ndim - 1; d-- > 0;) {
+			const size_t idx = rem % shape_a[d];
+			rem /= shape_a[d];
+			a_off += idx * a_strides[d];
+			b_off += idx * b_strides[d];
 		}
-		a(idx) *= b_bc(idx);
+		T* ar = a_ptr + a_off;
+		const T* br = b_ptr + b_off;
+		for (size_t j = 0; j < inner; ++j)
+			ar[j * a_is] *= br[j * b_is];
 	}
 }
 
 template<typename T>
 void div_inplace(Tensor<T>& a, const Tensor<T>& b) {
-	const auto& shape_a = a.get_shape();
+	const std::vector<size_t> shape_a = a.get_shape();
 	Tensor<T> b_bc = (shape_a == b.get_shape()) ? b : broadcast_to(b, shape_a);
 
 	const size_t ndim = shape_a.size();
 	const size_t total = a.size();
+	if (total == 0) return;
 
-	//#pragma omp parallel for
-	for (size_t flat_idx = 0; flat_idx < total; ++flat_idx) {
-		std::vector<size_t> idx(ndim);
-		size_t rem = flat_idx;
-		for (size_t i = ndim; i-- > 0;) {
-			idx[i] = rem % shape_a[i];
-			rem /= shape_a[i];
+	// Zero check on the (small, un-broadcast) divisor before the parallel loop.
+	{
+		Tensor<T> b_c = b.contiguous();
+		const T* p = b_c.raw_data().data() + b_c.get_offset();
+		for (size_t i = 0, n = b_c.size(); i < n; ++i)
+			if (p[i] == static_cast<T>(0))
+				throw std::runtime_error("div_inplace: division by zero detected");
+	}
+
+	const std::vector<size_t> a_strides = a.get_strides();
+	const std::vector<size_t> b_strides = b_bc.get_strides();
+	T* a_ptr = a.raw_data().data() + a.get_offset();
+	const T* b_ptr = b_bc.raw_data().data() + b_bc.get_offset();
+
+	if (ndim == 0) { a_ptr[0] /= b_ptr[0]; return; }
+
+	const size_t inner = shape_a[ndim - 1];
+	const size_t a_is = a_strides[ndim - 1];
+	const size_t b_is = b_strides[ndim - 1];
+	const size_t rows = total / inner;
+
+	#pragma omp parallel for if(total > 65536)
+	for (size_t row = 0; row < rows; ++row) {
+		size_t rem = row, a_off = 0, b_off = 0;
+		for (size_t d = ndim - 1; d-- > 0;) {
+			const size_t idx = rem % shape_a[d];
+			rem /= shape_a[d];
+			a_off += idx * a_strides[d];
+			b_off += idx * b_strides[d];
 		}
-		if (b_bc(idx) == static_cast<T>(0))
-			throw std::runtime_error("div_inplace: division by zero detected");	
-		a(idx) += b_bc(idx);
+		T* ar = a_ptr + a_off;
+		const T* br = b_ptr + b_off;
+		for (size_t j = 0; j < inner; ++j)
+			ar[j * a_is] /= br[j * b_is];
 	}
 }
 
@@ -515,6 +598,7 @@ Tensor<T> sigmoid_naive(const Tensor<T>& x) {
 	Tensor<T> x_contig = x.contiguous();
 	const std::vector<T>& x_data = x_contig.raw_data();
 	std::vector<T> result_data(x_data.size());
+	#pragma omp parallel for
 	for (size_t i = 0; i < result_data.size(); i++)
 		result_data[i] = T(1) / (T(1) + std::exp(-x_data[i]));
 
@@ -526,6 +610,7 @@ Tensor<T> silu_naive(const Tensor<T>& x) {
 	Tensor<T> x_contig = x.contiguous();
 	const std::vector<T>& x_data = x_contig.raw_data();
 	std::vector<T> result_data(x_data.size());
+	#pragma omp parallel for
 	for (size_t i = 0; i < result_data.size(); i++)
 		result_data[i] = x_data[i] / (T(1) + std::exp(-x_data[i]));
 
@@ -638,6 +723,11 @@ Tensor<T> sigmoid(const Tensor<T>& x) {
 #ifdef USE_CUDA
 	if (x.device().type == dcz::DeviceType::CUDA) return sigmoid_cuda(x);
 #endif
+#ifdef USE_MKL
+	if constexpr (std::is_same<T, float>::value || std::is_same<T, double>::value) {
+		if (dcz::BackendConfig::get().use_mkl) return sigmoid_mkl(x);
+	}
+#endif
 	return sigmoid_naive(x);
 }
 
@@ -648,6 +738,11 @@ Tensor<T> silu(const Tensor<T>& x) {
 #endif
 #ifdef USE_CUDA
 	if (x.device().type == dcz::DeviceType::CUDA) return silu_cuda(x);
+#endif
+#ifdef USE_MKL
+	if constexpr (std::is_same<T, float>::value || std::is_same<T, double>::value) {
+		if (dcz::BackendConfig::get().use_mkl) return silu_mkl(x);
+	}
 #endif
 	return silu_naive(x);
 }

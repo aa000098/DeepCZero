@@ -28,6 +28,11 @@ Variable function::Conv2d::forward(const std::vector<Variable>& xs) {
 	}
 #endif
 
+#ifdef USE_DNNL
+	if (!pointwise && x.device().is_cpu())
+		return Variable(tensor::conv2d_dnnl(x, W, b, stride, pad));
+#endif
+
 	// [N, C, KH, KW, OH, OW]
 	const auto x_shape = x.get_shape();
 	const Tensor<> col = pointwise

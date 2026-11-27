@@ -89,6 +89,51 @@ static void test_dot() {
 	expect_close("dot batch-broadcast A", dot_naive(Ab1, Bb2), dot_mkl(Ab1, Bb2));
 }
 
+static void test_inplace_and_pad() {
+	// In-place broadcast add on a contiguous tensor vs out-of-place reference
+	auto y = random_tensor({2, 5, 6, 7});
+	auto bias = random_tensor({5});
+	auto ref = add_mkl(y, broadcast_to(bias.reshape({1, 5, 1, 1}), {2, 5, 6, 7}).contiguous());
+	Tensor<float> y1(y.get_shape(), y.data());  // deep copy
+	y1 += bias.reshape({1, 5, 1, 1});
+	expect_close("add_inplace bias broadcast", y1, ref);
+
+	// In-place add where the target is a non-contiguous view (slice of a bigger tensor)
+	auto big = random_tensor({4, 6});
+	auto big_copy = Tensor<float>(big.get_shape(), big.data());
+	auto row = random_tensor({3});
+	Tensor<float> view = big.slice(1, 2, 5);      // [4, 3] view, offset 2, stride 6
+	view += row;
+	auto expected = Tensor<float>(big_copy.get_shape(), big_copy.data());
+	for (size_t i = 0; i < 4; ++i)
+		for (size_t j = 0; j < 3; ++j)
+			expected.raw_data()[i * 6 + 2 + j] += row.raw_data()[j];
+	expect_close("add_inplace into slice view", big, expected);
+
+	// div_inplace (previously added instead of dividing)
+	auto num = random_tensor({3, 4});
+	auto den = random_tensor({4});
+	for (auto& v : den.raw_data()) v += (v >= 0 ? 1.0f : -1.0f);
+	auto ref_div = div_mkl(num, broadcast_to(den, {3, 4}).contiguous());
+	Tensor<float> q(num.get_shape(), num.data());
+	q /= den;
+	expect_close("div_inplace broadcast", q, ref_div);
+
+	// pad: contiguous input vs transposed-view input (must materialize correctly)
+	auto img = random_tensor({2, 3, 5, 4});
+	auto padded = img.pad({{0, 0}, {0, 0}, {1, 2}, {2, 1}}, 0.0f);
+	Tensor<float> manual({2, 3, 8, 7}, 0.0f);
+	for (size_t n = 0; n < 2; ++n) for (size_t c = 0; c < 3; ++c)
+		for (size_t h = 0; h < 5; ++h) for (size_t w = 0; w < 4; ++w)
+			manual.raw_data()[((n * 3 + c) * 8 + h + 1) * 7 + w + 2] = img.raw_data()[((n * 3 + c) * 5 + h) * 4 + w];
+	expect_close("pad contiguous", padded, manual);
+
+	auto imgT = img.transpose({0, 1, 3, 2});       // [2,3,4,5] view
+	auto paddedT = imgT.pad({{0, 0}, {0, 0}, {1, 1}, {1, 1}}, 0.0f);
+	auto paddedC = imgT.contiguous().pad({{0, 0}, {0, 0}, {1, 1}, {1, 1}}, 0.0f);
+	expect_close("pad transposed view", paddedT, paddedC);
+}
+
 int main() {
 #ifndef USE_MKL
 	std::cout << "MKL disabled; nothing to cross-check." << std::endl;
@@ -97,6 +142,7 @@ int main() {
 	srand(0);
 	test_elementwise();
 	test_dot();
+	test_inplace_and_pad();
 	if (failures) {
 		std::cout << failures << " failure(s)" << std::endl;
 		return 1;

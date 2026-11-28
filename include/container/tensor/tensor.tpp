@@ -523,18 +523,33 @@ Tensor<T> Tensor<T>::contiguous() const {
         return Tensor<T>(shape, new_data);
     }
 
-    // Slow path: non-contiguous (transpose, broadcast, etc.)
+    // Slow path: non-contiguous (transpose, broadcast, etc.). Walk the source
+    // through its strides directly: decompose the coordinate once per output
+    // row and stream the innermost dimension, instead of one virtual
+    // operator() call per element.
     Tensor<T> result(shape);
-    std::vector<T>& result_data = result.raw_data();
-    std::vector<size_t> indices(shape.size(), 0);
+    T* out = result.raw_data().data();
+    if (total == 0) return result;
 
-    for (size_t i = 0; i < total; ++i) {
-        result_data[i] = (*this)(indices);
-        for (size_t j = shape.size() - 1; j < shape.size(); --j) {
-            if (++indices[j] < shape[j]) break;
-            indices[j] = 0;
-            if (j == 0) break;
+    const T* src = raw_data().data() + get_offset();
+    const size_t ndim = shape.size();
+    const size_t inner = shape[ndim - 1];
+    const size_t inner_stride = strides[ndim - 1];
+    const size_t rows = total / inner;
+
+    #pragma omp parallel for if(total > 65536)
+    for (size_t row = 0; row < rows; ++row) {
+        size_t rem = row;
+        size_t off = 0;
+        for (size_t d = ndim - 1; d-- > 0;) {
+            const size_t idx = rem % shape[d];
+            rem /= shape[d];
+            off += idx * strides[d];
         }
+        const T* s = src + off;
+        T* o = out + row * inner;
+        for (size_t j = 0; j < inner; ++j)
+            o[j] = s[j * inner_stride];
     }
 
     return result;

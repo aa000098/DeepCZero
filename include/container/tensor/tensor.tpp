@@ -166,48 +166,62 @@ Tensor<T> Tensor<T>::sum(const std::vector<int>& axis, bool keepdims) const {
     }
 #endif
 
-    const auto& src_shape = impl->get_shape();
-    const auto& src_strides = impl->get_strides();
-    const auto& src_data = impl->raw_data();
+    // Views (transpose/slice/broadcast) are materialised first so the flat
+    // walk below matches the logical element order.
+    const Tensor<T> src = this->contiguous();
+    const std::vector<size_t> src_shape = src.get_shape();
+    const size_t ndim = src_shape.size();
 
-    std::set<size_t> reduce_axis = normalize_axes(axis, src_shape.size());
-	
-	if (reduce_axis.empty()) {
-    	for (size_t i = 0; i < src_shape.size(); ++i)
-        	reduce_axis.insert(i);
-	}
+    std::set<size_t> reduce_axis = normalize_axes(axis, ndim);
+    if (reduce_axis.empty())
+        for (size_t i = 0; i < ndim; ++i) reduce_axis.insert(i);
 
-    // 1. 결과 shape 계산
-    std::vector<size_t> result_shape = compute_reduced_shape(src_shape, reduce_axis, keepdims);;
-
+    std::vector<size_t> result_shape = compute_reduced_shape(src_shape, reduce_axis, keepdims);
     Tensor<T> result(result_shape, T{});
-    auto& result_data = result.raw_data();
-    auto result_strides = compute_contiguous_strides(result_shape);
+    const size_t total = src.size();
+    if (total == 0 || ndim == 0) {
+        if (ndim == 0 && total == 1) result.raw_data()[0] = src.raw_data()[src.get_offset()];
+        return result;
+    }
 
-    // 2. 모든 인덱스를 순회하여 값을 더함
-    size_t total = src_data.size();
+    // Stride of each source dim inside the result: 0 for reduced dims, the
+    // contiguous stride of the surviving dim otherwise. With keepdims the
+    // reduced dim is kept at index 0 so its stride never contributes.
+    const std::vector<size_t> result_strides = compute_contiguous_strides(result_shape);
+    std::vector<size_t> dst_stride(ndim, 0);
+    for (size_t d = 0, r = 0; d < ndim; ++d) {
+        if (reduce_axis.count(d)) { if (keepdims) ++r; continue; }
+        dst_stride[d] = result_strides[r++];
+    }
 
-    for (size_t flat_idx = 0; flat_idx < total; ++flat_idx) {
-		// 다차원 인덱스 계산
-        std::vector<size_t> idx = unflatten_index(flat_idx, src_shape);;
+    const T* sp = src.raw_data().data() + src.get_offset();
+    T* rp = result.raw_data().data();
+    const size_t inner = src_shape[ndim - 1];
+    const size_t inner_dst = dst_stride[ndim - 1];
+    const size_t rows = total / inner;
 
-        // 결과 텐서 인덱스 계산 (축 제외)
-        std::vector<size_t> dst_idx;
-        for (size_t i = 0; i < idx.size(); ++i) {
-            if (!reduce_axis.count(i)) {
-                dst_idx.push_back(idx[i]);
-            } else if (keepdims) {
-                dst_idx.push_back(0);
-            }
+    // Decompose the coordinate once per row; the innermost dim either
+    // accumulates into one output (reduced) or streams alongside it.
+    for (size_t row = 0; row < rows; ++row) {
+        size_t rem = row;
+        size_t dst = 0;
+        for (size_t d = ndim - 1; d-- > 0;) {
+            const size_t idx = rem % src_shape[d];
+            rem /= src_shape[d];
+            dst += idx * dst_stride[d];
         }
-
-        // flatten index 계산
-        size_t dst_flat = flatten_index(dst_idx, result_strides);
-        result_data[dst_flat] += src_data[flat_idx];
+        const T* s = sp + row * inner;
+        if (inner_dst == 0) {
+            T acc = T{};
+            for (size_t j = 0; j < inner; ++j) acc += s[j];
+            rp[dst] += acc;
+        } else {
+            T* o = rp + dst;
+            for (size_t j = 0; j < inner; ++j) o[j * inner_dst] += s[j];
+        }
     }
 
     return result;
-
 }
 
 template<typename T>

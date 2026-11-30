@@ -227,7 +227,6 @@ Tensor<T> Tensor<T>::sum(const std::vector<int>& axis, bool keepdims) const {
 template<typename T>
 Tensor<T> max_along_axis(const Tensor<T>& x, int axis, bool keepdims) {
     const auto& src_shape = x.get_shape();
-    const auto& src_data = x.raw_data();
     size_t ndim = src_shape.size();
 
     // 음수 axis 처리
@@ -236,31 +235,33 @@ Tensor<T> max_along_axis(const Tensor<T>& x, int axis, bool keepdims) {
     if (axis < 0 || axis >= static_cast<int>(ndim))
         throw std::invalid_argument("max_along_axis: invalid axis");
 
-    // 1. reduced shape 계산
     std::set<size_t> reduce_axes = { static_cast<size_t>(axis) };
     std::vector<size_t> result_shape = compute_reduced_shape(src_shape, reduce_axes, keepdims);
-    std::vector<size_t> result_strides = compute_contiguous_strides(result_shape);
-
 	Tensor<T> result(result_shape, std::numeric_limits<T>::lowest());
-	auto& result_data = result.raw_data();
+	if (x.size() == 0) return result;
 
-	// 2. 순회하며 max 계산
-	size_t total = x.size();
-	for (size_t flat_idx = 0; flat_idx < total; ++flat_idx) {
-		std::vector<size_t> idx = unflatten_index(flat_idx, src_shape);
+	// View the contiguous source as [outer, K, inner] with K the reduced
+	// axis: every (outer, inner) pair owns exactly one output element, so
+	// the outer loop can run in parallel without races.
+	const Tensor<T> src = x.contiguous();
+	const T* sp = src.raw_data().data() + src.get_offset();
+	T* rp = result.raw_data().data();
 
-		std::vector<size_t> dst_idx;
-		for (size_t i = 0; i < ndim; ++i) {
-			if (reduce_axes.count(i)) {
-				if (keepdims) 
-					dst_idx.push_back(0);
-			} else
-				dst_idx.push_back(idx[i]);
+	size_t outer = 1, inner = 1;
+	for (size_t d = 0; d < static_cast<size_t>(axis); ++d) outer *= src_shape[d];
+	for (size_t d = axis + 1; d < ndim; ++d) inner *= src_shape[d];
+	const size_t K = src_shape[axis];
+
+	#pragma omp parallel for if(outer * inner > 4096)
+	for (size_t o = 0; o < outer; ++o) {
+		const T* base = sp + o * K * inner;
+		T* out = rp + o * inner;
+		for (size_t k = 0; k < K; ++k) {
+			const T* s = base + k * inner;
+			for (size_t i = 0; i < inner; ++i)
+				out[i] = std::max(out[i], s[i]);
 		}
-
-        size_t dst_flat = flatten_index(dst_idx, result_strides);
-        result_data[dst_flat] = std::max(result_data[dst_flat], src_data[flat_idx]);
-    }
+	}
 
     return result;
 }

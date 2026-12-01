@@ -309,56 +309,42 @@ Tensor<T> Tensor<T>::max(const std::vector<int>& axes,
 template <typename T>
 Tensor<size_t> argmax_along_axis(const Tensor<T>& x, int axis, bool keepdims) {
     const auto& src_shape = x.get_shape();
-	const auto& src_stride = x.get_strides();
-    const auto& src_data = x.raw_data();
     size_t ndim = src_shape.size();
 
     // 음수 axis 처리
     if (axis < 0) axis += static_cast<int>(ndim);
 
     if (axis < 0 || axis >= static_cast<int>(ndim))
-        throw std::invalid_argument("max_along_axis: invalid axis");
+        throw std::invalid_argument("argmax_along_axis: invalid axis");
 
-    // 1. reduced shape 계산
     std::set<size_t> reduce_axes = { static_cast<size_t>(axis) };
     std::vector<size_t> result_shape = compute_reduced_shape(src_shape, reduce_axes, keepdims);
-    std::vector<size_t> result_strides = compute_contiguous_strides(result_shape);
-
 	Tensor<size_t> result(result_shape, 0);
-	auto& result_data = result.raw_data();
-	std::vector<bool> is_initialized(result_data.size(), false);
+	if (x.size() == 0) return result;
 
-	// 2. 순회하며 argmax 계산
-	size_t total = x.size();
-	for (size_t flat_idx = 0; flat_idx < total; flat_idx++) {
-		std::vector<size_t> idx = unflatten_index(flat_idx, src_shape);
+	// Same [outer, K, inner] decomposition as max_along_axis. The first
+	// slice along K seeds the running max, later slices replace it only on
+	// a strictly greater value, so ties keep the lowest index.
+	const Tensor<T> src = x.contiguous();
+	const T* sp = src.raw_data().data() + src.get_offset();
+	size_t* rp = result.raw_data().data();
 
-		// argmax result 인덱스 
-		std::vector<size_t> dst_idx;
-		for (size_t i = 0; i < ndim; i++) {
-			if (i == static_cast<size_t>(axis)) {
-				if (keepdims) dst_idx.push_back(0);
-				continue;
+	size_t outer = 1, inner = 1;
+	for (size_t d = 0; d < static_cast<size_t>(axis); ++d) outer *= src_shape[d];
+	for (size_t d = axis + 1; d < ndim; ++d) inner *= src_shape[d];
+	const size_t K = src_shape[axis];
+
+	#pragma omp parallel for if(outer * inner > 4096)
+	for (size_t o = 0; o < outer; ++o) {
+		const T* base = sp + o * K * inner;
+		size_t* out = rp + o * inner;
+		std::vector<T> best(base, base + inner);
+		for (size_t k = 1; k < K; ++k) {
+			const T* s = base + k * inner;
+			for (size_t i = 0; i < inner; ++i) {
+				if (s[i] > best[i]) { best[i] = s[i]; out[i] = k; }
 			}
-			dst_idx.push_back(idx[i]);
 		}
-
-		size_t dst_flat = flatten_index(dst_idx, result_strides);
-
-		// 타겟 axis에서의 flat_idx의 unflatten index  
-		size_t candidate_idx = idx[axis];
-
-		// 첫 초기화
-		if (!is_initialized[dst_flat]) {
-			result_data[dst_flat] = candidate_idx;
-			is_initialized[dst_flat] = true;
-		} else { 
-		// 임시 최대값 result_data[dst_flat]과 현재값 src_data[flat_idx] 비교 
-			std::vector<size_t> old_idx = replace_axis(idx, axis, result_data[dst_flat]);		
-			if (src_data[flat_idx] > src_data[flatten_index(old_idx, src_stride)])
-				result_data[dst_flat] = candidate_idx;
-		}
-
 	}
 
 	return result;

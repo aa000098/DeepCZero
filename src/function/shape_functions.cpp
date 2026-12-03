@@ -277,15 +277,20 @@ std::vector<Variable> function::Upsample::backward(const Variable& gy) {
 			}
 		}
 	} else {
-		for (size_t n = 0; n < N; n++) {
-			for (size_t c = 0; c < C; c++) {
-				for (size_t oh = 0; oh < OH; oh++) {
-					for (size_t ow = 0; ow < OW; ow++) {
-						size_t ih = oh / sf;
-						size_t iw = ow / sf;
-						gx({n, c, ih, iw}) +=
-							gy_data({n, c, oh, ow});
-					}
+		// Nearest: every input pixel owns an sf x sf block of gy, so each
+		// (plane, ih) row can be accumulated independently.
+		const Tensor<> gy_contig = gy_data.contiguous();
+		const float* gy_ptr = gy_contig.raw_data().data();
+		float* gx_ptr = gx.raw_data().data();
+
+		#pragma omp parallel for collapse(2)
+		for (size_t nc = 0; nc < N * C; nc++) {
+			for (size_t ih = 0; ih < H; ih++) {
+				float* gx_row = gx_ptr + (nc * H + ih) * W;
+				for (size_t dh = 0; dh < sf; dh++) {
+					const float* gy_row = gy_ptr + (nc * OH + ih * sf + dh) * OW;
+					for (size_t ow = 0; ow < OW; ow++)
+						gx_row[ow / sf] += gy_row[ow];
 				}
 			}
 		}

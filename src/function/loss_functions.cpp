@@ -1,5 +1,7 @@
 #include "function/loss_functions.hpp"
 #include "container/tensor/tensor_all.hpp"
+#include <algorithm>
+#include <cmath>
 
 
 Variable function::MeanSquaredError::forward(const std::vector<Variable>& xs) {
@@ -42,26 +44,29 @@ Variable function::SoftmaxCrossEntropyError::forward(const std::vector<Variable>
 	}
 #endif
 
-	float N = x.get_shape()[0];
+	const size_t N = x.get_shape()[0];
+	const size_t C = x.get_shape()[1];
 
-	// logsumexp
-	Tensor<> m = x.max({1}, true);
-	Tensor<> y = exp(x - m);
-	Tensor<> sum_y = y.sum({1}, true);
-	sum_y = log(sum_y);
+	// Per-row logsumexp in one pass: loss_i = logsumexp(x_i) - x_i[t_i].
+	// Avoids the five full-size temporaries (max, x - m, exp, sum, log).
+	const Tensor<> xc = x.contiguous();
+	const Tensor<> tc = t.contiguous();
+	const float* xp = xc.raw_data().data();
+	const float* tp = tc.raw_data().data();
 
-	Tensor<> log_z = m + sum_y;
-	Tensor<> log_p = x - log_z;
-
-	float loss = 0.0f;
+	double loss = 0.0;
+	#pragma omp parallel for reduction(+:loss) if(N * C > 65536)
 	for (size_t i = 0; i < N; i++) {
-		size_t label = static_cast<size_t>(t({i}));
-		loss += -log_p({i, label});
+		const float* row = xp + i * C;
+		float m = row[0];
+		for (size_t j = 1; j < C; j++) m = std::max(m, row[j]);
+		float s = 0.0f;
+		for (size_t j = 0; j < C; j++) s += std::exp(row[j] - m);
+		const size_t label = static_cast<size_t>(tp[i]);
+		loss += static_cast<double>(m + std::log(s) - row[label]);
 	}
 
-	loss /= N;
-
-	return Variable(Tensor<>(1, loss));
+	return Variable(Tensor<>(1, static_cast<float>(loss / N)));
 }
 
 std::vector<Variable> function::SoftmaxCrossEntropyError::backward(const Variable& gy) {

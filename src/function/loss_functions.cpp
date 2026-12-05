@@ -90,21 +90,34 @@ std::vector<Variable> function::SoftmaxCrossEntropyError::backward(const Variabl
 	}
 #endif
 
-	size_t N = x.shape()[0];
-	size_t C = x.shape()[1];
+	const size_t N = x.shape()[0];
+	const size_t C = x.shape()[1];
 
-	Variable y = softmax(x);
+	// dx_i = (softmax(x_i) - onehot(t_i)) * gy / N, computed per row in one
+	// pass. Mirrors the SYCL/CUDA paths, which also return a plain tensor.
+	const Tensor<> xc = x.data().contiguous();
+	const Tensor<> tc = t.data().contiguous();
+	const float* xp = xc.raw_data().data();
+	const float* tp = tc.raw_data().data();
+	const float scale = gy.data().contiguous().raw_data()[0] / static_cast<float>(N);
 
-	Tensor<> t_onehot({N, C}, 0.0f);
+	Tensor<> dx({N, C});
+	float* dp = dx.raw_data().data();
 
+	#pragma omp parallel for if(N * C > 65536)
 	for (size_t i = 0; i < N; i++) {
-		size_t label = t.data()({i});
-		t_onehot({i, label}) = 1.0f;
+		const float* row = xp + i * C;
+		float* out = dp + i * C;
+		float m = row[0];
+		for (size_t j = 1; j < C; j++) m = std::max(m, row[j]);
+		float s = 0.0f;
+		for (size_t j = 0; j < C; j++) { out[j] = std::exp(row[j] - m); s += out[j]; }
+		const float inv = 1.0f / s;
+		for (size_t j = 0; j < C; j++) out[j] *= inv * scale;
+		out[static_cast<size_t>(tp[i])] -= scale;
 	}
 
-	Variable dx = (y - Variable(t_onehot)) * (gy / static_cast<float>(N));
-
-	return { dx };
+	return { Variable(dx) };
 }
 
 

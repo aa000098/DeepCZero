@@ -1,6 +1,9 @@
 # build file
 build/
 bin/
+# alternate build trees, e.g. make BUILD_DIR=build_mkl BIN_DIR=bin_mkl
+build_*/
+bin_*/
 models/
 venv/
 
@@ -9,6 +12,7 @@ venv/
 tags
 
 *.o
+*.d
 *.out
 *.exe
 *.a
@@ -17,3 +21,5 @@ tags
 *.log
 *.pt
 data/
+# binaries compiled next to their source
+test/benchmark/yolov5_benchmark

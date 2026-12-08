@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <vector>
 #include "function/normalization_functions.hpp"
 #include "container/tensor/tensor_all.hpp"
 #include "config/config.hpp"
@@ -38,15 +40,37 @@ Variable function::BatchNorm2dFunc::forward(const std::vector<Variable>& xs) {
 
 	Tensor<> mu, var;
 	if (is_training) {
-		// Compute batch mean per channel
-		mu = x.sum({0, 2, 3}) / M;  // [C]
+		// Per-channel mean and biased variance in one pass over x, using a
+		// double accumulator per (n, c) plane so no broadcast copy of mu
+		// or a full-size diff tensor is needed.
+		const Tensor<> xc = x.contiguous();
+		const float* xp = xc.raw_data().data();
+		const size_t HW = H * W;
 
-		// Compute batch variance per channel
-		Tensor<> mu_4d({1, C, 1, 1}, mu.raw_data());
-		Tensor<> mu_bc = broadcast_to(mu_4d, {N, C, H, W}).contiguous();
-		Tensor<> diff = x - mu_bc;
-		Tensor<> diff_sq = diff * diff;
-		var = diff_sq.sum({0, 2, 3}) / M;  // [C]
+		std::vector<double> sum(C, 0.0), sumsq(C, 0.0);
+		#pragma omp parallel for
+		for (size_t c = 0; c < C; ++c) {
+			double s = 0.0, ss = 0.0;
+			for (size_t n = 0; n < N; ++n) {
+				const float* plane = xp + (n * C + c) * HW;
+				for (size_t i = 0; i < HW; ++i) {
+					const double v = plane[i];
+					s += v;
+					ss += v * v;
+				}
+			}
+			sum[c] = s;
+			sumsq[c] = ss;
+		}
+
+		mu = Tensor<>({C});
+		var = Tensor<>({C});
+		for (size_t c = 0; c < C; ++c) {
+			const double m = sum[c] / M;
+			mu.raw_data()[c] = static_cast<float>(m);
+			// E[x^2] - E[x]^2, clamped so rounding cannot produce a negative variance
+			var.raw_data()[c] = static_cast<float>(std::max(0.0, sumsq[c] / M - m * m));
+		}
 	} else {
 		mu = !orig_device.is_cpu() ? xs[3].data().cpu() : xs[3].data();
 		var = !orig_device.is_cpu() ? xs[4].data().cpu() : xs[4].data();
